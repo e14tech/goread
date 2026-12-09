@@ -2,26 +2,178 @@
 // relevant to a question, stripped and capped, so a language model
 // can read the page without overflowing its context window.
 //
-// Planned usage:
-//
 //	goread [-max 1500] URL question
 //
-// Nothing here fetches or parses yet. Until that work lands, goread
-// prints an error object and exits 1.
+// Success prints {"title","url","text"} and exits 0. Any failure
+// prints {"error":"..."} on stdout and exits 1. ollama-door reads
+// that stdout as the tool result. -h prints usage on stderr and
+// does not print JSON.
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 )
 
-func main() {
-	// Planned flag. URL and question will be the two positional
-	// arguments. The value is not read yet.
-	flag.Int("max", 1500, "maximum characters of page text to return")
-	flag.Parse()
+const (
+	// defaultMaxRunes is the character cap when -max is omitted.
+	// Counted in runes so a multi-byte character is one character.
+	defaultMaxRunes = 1500
 
-	fmt.Println(`{"error":"not implemented yet"}`)
-	os.Exit(1)
+	// maxMaxRunes keeps a single tool result far under ollama-door's
+	// 64KB stdout cap, even if JSON has to escape quotes.
+	maxMaxRunes = 8000
+
+	// maxTitleRunes stops a huge <title> from crowding out the text.
+	maxTitleRunes = 200
+)
+
+// result is the success JSON. The field names are what the model reads.
+// Empty strings stay "", not null, so the shape does not change.
+type result struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
+	Text  string `json:"text"`
+}
+
+// toolError is the failure JSON. Same shape gosearch uses.
+type toolError struct {
+	Error string `json:"error"`
+}
+
+// options is one parsed invocation.
+type options struct {
+	max      int
+	pageURL  string
+	question string
+}
+
+func main() {
+	os.Exit(execute(os.Args[1:], os.Stdout))
+}
+
+// execute runs one fetch and writes a single JSON object to stdout.
+// It returns the process exit code. Tests call this instead of main
+// so they can pass a buffer and avoid os.Exit.
+func execute(args []string, stdout io.Writer) int {
+	// nil, nil means the real public-address check and the real DNS
+	// resolver. Tests pass substitutes. There is no flag to do that.
+	return executeWith(args, stdout, nil, nil)
+}
+
+// executeWith is execute with a test double for the address check and
+// the DNS lookup. A nil allow uses isPublicIP. A nil lookup uses the
+// system resolver.
+func executeWith(args []string, stdout io.Writer, allow allowFunc, lookup lookupFunc) int {
+	if err := run(args, stdout, allow, lookup); err != nil {
+		// -h already printed usage to stderr. It is for a person at
+		// the terminal, so it must not become tool JSON.
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		writeError(stdout, err)
+		return 1
+	}
+	return 0
+}
+
+// run parses args, fetches the page, and writes the trimmed text.
+// On failure it returns the error and writes nothing. executeWith
+// turns that error into {"error":"..."} so every failure has the
+// same shape.
+func run(args []string, stdout io.Writer, allow allowFunc, lookup lookupFunc) error {
+	opts, err := parseArgs(args)
+	if err != nil {
+		return err
+	}
+	page, err := fetchHTML(context.Background(), opts.pageURL, allow, lookup)
+	if err != nil {
+		return err
+	}
+	// The question is only used here, to pick paragraphs. It is not
+	// sent to the site.
+	title, text, err := relevantText(page.html, opts.question, opts.max)
+	if err != nil {
+		return err
+	}
+	return writeResult(stdout, result{
+		Title: limitRunes(title, maxTitleRunes),
+		URL:   page.finalURL,
+		Text:  text,
+	})
+}
+
+// parseArgs reads flags from args. It uses its own FlagSet so tests can
+// parse more than once. The global flag set can be parsed only once,
+// and its errors would exit the test process.
+func parseArgs(args []string) (options, error) {
+	fs := flag.NewFlagSet("goread", flag.ContinueOnError)
+	// The flag package writes its own text while parsing. Discard that
+	// so a bad flag is only the JSON object on stdout. -h prints usage
+	// itself, on stderr, and does not write JSON.
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+
+	max := fs.Int("max", defaultMaxRunes, "maximum characters of page text to return")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(fs)
+		}
+		return options{}, err
+	}
+	if *max < 1 || *max > maxMaxRunes {
+		return options{}, fmt.Errorf("-max must be from 1 to %d", maxMaxRunes)
+	}
+	// Flags come first. Parsing stops at the URL, so a question that
+	// looks like a flag (for example "-h") stays a question.
+	rest := fs.Args()
+	if len(rest) != 2 {
+		return options{}, errors.New("usage: goread [-max 1500] URL question")
+	}
+	pageURL := strings.TrimSpace(rest[0])
+	question := strings.TrimSpace(rest[1])
+	if pageURL == "" {
+		return options{}, errors.New("URL is required")
+	}
+	if question == "" {
+		return options{}, errors.New("question is required")
+	}
+	return options{max: *max, pageURL: pageURL, question: question}, nil
+}
+
+// printUsage writes the help text to stderr. stdout stays empty so
+// help cannot be mistaken for a tool result.
+func printUsage(fs *flag.FlagSet) {
+	fmt.Fprintf(os.Stderr, "usage: goread [-max %d] URL question\n\n", defaultMaxRunes)
+	fmt.Fprintf(os.Stderr, "Fetch one http or https page and print the text that matches the question, as JSON.\n\n")
+	fs.SetOutput(os.Stderr)
+	fs.PrintDefaults()
+}
+
+// writeResult prints the success object and a trailing newline.
+// json.Encoder.Encode adds that newline. SetEscapeHTML(false) leaves
+// &, <, and > as themselves. The model reads this text, and \u003c is
+// harder to see than <.
+func writeResult(w io.Writer, res result) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(res)
+}
+
+// writeError prints {"error":"..."} and a trailing newline.
+// The message is the Go error text. It does not include the page body.
+func writeError(w io.Writer, err error) {
+	msg := "unknown error"
+	if err != nil {
+		msg = err.Error()
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(toolError{Error: msg})
 }
