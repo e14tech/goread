@@ -1,3 +1,5 @@
 module github.com/e14tech/goread
 
 go 1.22
+
+require golang.org/x/net v0.34.0
