@@ -180,7 +180,7 @@ func TestDialUsesCheckedAddress(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	page, err := fetchHTML(ctx, "http://name.test:"+port+"/x", allowLoopback, lookup)
+	page, err := fetchPage(ctx, "http://name.test:"+port+"/x", allowLoopback, lookup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestDialRefusesRebind(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := fetchHTML(ctx, "http://rebind.test/page", nil, lookup)
+	_, err := fetchPage(ctx, "http://rebind.test/page", nil, lookup)
 	if n.Load() < 2 {
 		t.Fatalf("dial path did not look up again (calls=%d err=%v)", n.Load(), err)
 	}
@@ -224,7 +224,7 @@ func TestRedirectToPrivateIsBlocked(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := fetchHTML(ctx, srv.URL, allowLoopback, nil)
+	_, err := fetchPage(ctx, srv.URL, allowLoopback, nil)
 	if err == nil || !strings.Contains(err.Error(), "refusing non-public") {
 		t.Fatalf("err=%v", err)
 	}
@@ -244,7 +244,7 @@ func TestRedirectToAllowedHost(t *testing.T) {
 	}))
 	defer first.Close()
 
-	page, err := fetchHTML(context.Background(), first.URL, allowLoopback, nil)
+	page, err := fetchPage(context.Background(), first.URL, allowLoopback, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestTooManyRedirects(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err == nil || !strings.Contains(err.Error(), "stopped after 5 redirects") {
 		t.Fatalf("err=%v", err)
 	}
@@ -293,7 +293,7 @@ func TestRejectsNonHTML(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+			_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 			if err == nil || !strings.Contains(err.Error(), "not HTML") {
 				t.Fatalf("err=%v", err)
 			}
@@ -303,7 +303,7 @@ func TestRejectsNonHTML(t *testing.T) {
 
 func TestAcceptsXHTML(t *testing.T) {
 	srv := newHTMLServer(t, "<html><head><title>X</title></head><body><p>xhtml body</p></body></html>", "application/xhtml+xml; charset=utf-8")
-	page, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	page, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,8 +319,8 @@ func TestAcceptsXHTML(t *testing.T) {
 func TestBodyTooLarge(t *testing.T) {
 	payload := strings.Repeat("a", maxBodyBytes+1)
 	srv := newHTMLServer(t, "<p>"+payload+"</p>", "text/html")
-	_, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
-	if err == nil || !strings.Contains(err.Error(), "larger than 1MB") {
+	_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
+	if err == nil || !strings.Contains(err.Error(), "1 MB fetch cap") {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -328,7 +328,7 @@ func TestBodyTooLarge(t *testing.T) {
 func TestLatin1Charset(t *testing.T) {
 	body := "<html><body><p>caf\xe9</p></body></html>"
 	srv := newHTMLServer(t, body, "text/html; charset=iso-8859-1")
-	page, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	page, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestLatin1Charset(t *testing.T) {
 
 func TestUnsupportedCharset(t *testing.T) {
 	srv := newHTMLServer(t, "<p>hi</p>", "text/html; charset=utf-16")
-	_, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err == nil || !strings.Contains(err.Error(), "charset") {
 		t.Fatalf("err=%v", err)
 	}
@@ -357,7 +357,7 @@ func TestIgnoresProxyEnv(t *testing.T) {
 	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
 
 	srv := newHTMLServer(t, "<p>direct connection</p>", "text/html")
-	page, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	page, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestAllowIsUsedAtDial(t *testing.T) {
 		return allowLoopback(ip)
 	}
 	srv := newHTMLServer(t, "<p>counted</p>", "text/html")
-	if _, err := fetchHTML(context.Background(), srv.URL, allow, nil); err != nil {
+	if _, err := fetchPage(context.Background(), srv.URL, allow, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Once while resolving, once before dial, and once in Dialer.Control.
@@ -387,13 +387,13 @@ func TestHTTPErrorAndEmptyHTML(t *testing.T) {
 		http.Error(w, "missing", http.StatusNotFound)
 	}))
 	defer srv.Close()
-	_, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err == nil || !strings.Contains(err.Error(), "HTTP 404") {
 		t.Fatalf("err=%v", err)
 	}
 
 	empty := newHTMLServer(t, "", "text/html")
-	page, err := fetchHTML(context.Background(), empty.URL, allowLoopback, nil)
+	page, err := fetchPage(context.Background(), empty.URL, allowLoopback, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,14 +414,14 @@ func TestUserAgentAndAccept(t *testing.T) {
 		_, _ = io.WriteString(w, "<p>hello</p>")
 	}))
 	defer srv.Close()
-	if _, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil); err != nil {
+	if _, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil); err != nil {
 		t.Fatal(err)
 	}
 	hdr := <-got
 	if hdr[0] != userAgent {
 		t.Fatalf("User-Agent %q", hdr[0])
 	}
-	if !strings.Contains(hdr[1], "text/html") {
+	if !strings.Contains(hdr[1], "text/html") || !strings.Contains(hdr[1], "application/pdf") {
 		t.Fatalf("Accept %q", hdr[1])
 	}
 }
@@ -432,7 +432,7 @@ func TestMixedPublicAndPrivateIsRefused(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := fetchHTML(ctx, "http://mixed.test/", nil, lookup)
+	_, err := fetchPage(ctx, "http://mixed.test/", nil, lookup)
 	if err == nil || !strings.Contains(err.Error(), "refusing non-public") {
 		t.Fatalf("err=%v", err)
 	}
@@ -441,7 +441,7 @@ func TestMixedPublicAndPrivateIsRefused(t *testing.T) {
 func TestWindows1252Quote(t *testing.T) {
 	body := "<p>say \x93hi\x94</p>"
 	srv := newHTMLServer(t, body, "text/html; charset=windows-1252")
-	page, err := fetchHTML(context.Background(), srv.URL, allowLoopback, nil)
+	page, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

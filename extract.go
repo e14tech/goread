@@ -1,7 +1,8 @@
 package main
 
 import (
-	"io"
+	"fmt"
+	"net/url"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -22,16 +23,32 @@ var skipTags = map[string]bool{
 	"noscript": true,
 }
 
-// blockTags are the elements we keep as paragraphs. A plain div is
-// not in this list: a lot of chrome lives in divs, and the spec asks
-// for paragraphs, headings, and list items. h4 and below are left out
-// for the same reason.
+// blockTags are the elements we keep as paragraphs. h4 and below are
+// left out: they are often labels, not article text.
 var blockTags = map[string]bool{
 	"p":  true,
 	"h1": true,
 	"h2": true,
 	"h3": true,
 	"li": true,
+}
+
+// containerTags wrap other blocks. A leaf container, one with no
+// nested paragraph, heading, list item, or nested container, is kept
+// as a paragraph. That picks up pages whose article lives in divs
+// without also copying a wrapper that already contains <p> text.
+var containerTags = map[string]bool{
+	"div":        true,
+	"article":    true,
+	"section":    true,
+	"main":       true,
+	"td":         true,
+	"th":         true,
+	"blockquote": true,
+	"pre":        true,
+	"dd":         true,
+	"dt":         true,
+	"figcaption": true,
 }
 
 // stopwords are grammar words, not the topic of the question.
@@ -58,37 +75,80 @@ type pageText struct {
 	blocks []string
 }
 
+// extracted is one page after keyword selection, paging, and, for
+// HTML, link collection. text is already the requested slice.
+type extracted struct {
+	title string
+	text  string
+	page  int
+	pages int
+	links []pageLink
+}
+
 // relevantText turns an HTML document into a title and a short ASCII
-// text that matches question. maxRunes caps text.
+// text that matches question. maxRunes caps text. It is the page-1
+// helper used by older tests.
 //
 // The returned strings are untrusted page content. A page can hide
 // instructions in its text (prompt injection). This function only
 // strips markup and shortens the words. It does not decide whether
 // those words are orders. The door must treat the JSON as data.
 func relevantText(htmlDoc, question string, maxRunes int) (title, text string, err error) {
-	page, err := parseHTML(strings.NewReader(htmlDoc))
+	got, err := extractHTML(htmlDoc, "", question, maxRunes, 1)
 	if err != nil {
 		return "", "", err
 	}
-	chosen := selectBlocks(page.blocks, keywords(question))
-	return page.title, joinLimited(chosen, maxRunes), nil
+	return got.title, got.text, nil
 }
 
-// parseHTML walks the document and collects the title and blocks.
-func parseHTML(r io.Reader) (pageText, error) {
-	doc, err := html.Parse(r)
+// extractHTML parses htmlDoc, keeps paragraphs that match question,
+// then returns the pageNum slice of that text. Links are collected
+// from the whole document, including nav and header. Keyword matching
+// runs on the whole page first; paging only slices the selected text.
+func extractHTML(htmlDoc, baseURL, question string, maxRunes, pageNum int) (extracted, error) {
+	doc, err := html.Parse(strings.NewReader(htmlDoc))
 	if err != nil {
-		return pageText{}, err
+		return extracted{}, err
 	}
 	var page pageText
 	walk(doc, &page)
-	return page, nil
+	got, err := paginateSelected(page.blocks, question, maxRunes, pageNum)
+	if err != nil {
+		return extracted{}, err
+	}
+	got.title = page.title
+	var base *url.URL
+	if baseURL != "" {
+		base, _ = url.Parse(baseURL)
+	}
+	got.links = collectLinks(doc, base)
+	return got, nil
+}
+
+// extractPlain runs the same keyword and paging pipeline on PDF text.
+// PDFs have no HTML links, so links stays empty.
+func extractPlain(plain, question string, maxRunes, pageNum int) (extracted, error) {
+	return paginateSelected(plainBlocks(plain), question, maxRunes, pageNum)
+}
+
+// paginateSelected keeps matching blocks, joins them, and returns one
+// page. Matching is on the full selected text, not on one page of the
+// raw document, so -page 2 still sees later matches.
+func paginateSelected(blocks []string, question string, maxRunes, pageNum int) (extracted, error) {
+	chosen := selectBlocks(blocks, keywords(question))
+	full := joinBlocks(chosen)
+	slice, pages, err := paginate(full, maxRunes, pageNum)
+	if err != nil {
+		return extracted{}, err
+	}
+	return extracted{text: slice, page: pageNum, pages: pages}, nil
 }
 
 // walk visits every element. Skipped tags are not entered. A block
 // becomes one paragraph, including the text of anything nested inside
 // it, and we do not also emit those nested blocks. That keeps a list
 // item from showing up twice. The rule is simple: the outer block wins.
+// A leaf div, or another leaf container, is kept the same way.
 func walk(n *html.Node, page *pageText) {
 	if n.Type == html.ElementNode {
 		switch {
@@ -106,11 +166,44 @@ func walk(n *html.Node, page *pageText) {
 				page.blocks = append(page.blocks, t)
 			}
 			return
+		case containerTags[n.Data] && isLeafContainer(n):
+			if t := clean(allText(n)); t != "" {
+				page.blocks = append(page.blocks, t)
+			}
+			return
 		}
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		walk(c, page)
 	}
+}
+
+// isLeafContainer reports whether n holds text of its own and does
+// not wrap another block or container. A wrapper around <p> is not a
+// leaf, so the paragraph is collected once, from the <p>.
+func isLeafContainer(n *html.Node) bool {
+	var nested bool
+	var scan func(*html.Node)
+	scan = func(cur *html.Node) {
+		if nested {
+			return
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type != html.ElementNode {
+				continue
+			}
+			if skipTags[c.Data] {
+				continue
+			}
+			if blockTags[c.Data] || containerTags[c.Data] {
+				nested = true
+				return
+			}
+			scan(c)
+		}
+	}
+	scan(n)
+	return !nested
 }
 
 // allText is the text inside n. Text inside a skipped tag is left
@@ -217,34 +310,84 @@ func splitWords(s string) []string {
 	return out
 }
 
-// joinLimited joins blocks with a blank line and stops at max runes.
-// The blank line counts toward the cap. A block that does not fit
-// is cut with limitRunes. Later blocks are left out.
-func joinLimited(blocks []string, max int) string {
-	if max <= 0 || len(blocks) == 0 {
+// joinBlocks joins paragraphs with a blank line. Paging slices the
+// joined text, so a long paragraph can span more than one page.
+func joinBlocks(blocks []string) string {
+	if len(blocks) == 0 {
 		return ""
 	}
-	var parts []string
-	used := 0
-	for _, block := range blocks {
-		sep := 0
-		if len(parts) > 0 {
-			sep = 2 // the "\n\n" between paragraphs
+	return strings.Join(blocks, "\n\n")
+}
+
+// paginate returns one max-rune slice of text. Page numbers start at
+// 1. Empty text is one empty page, so -page 1 still succeeds. A page
+// past the end is an error that names the last page.
+func paginate(text string, max, page int) (string, int, error) {
+	if page < 1 {
+		return "", 0, fmt.Errorf("requested page %d, but pages start at 1", page)
+	}
+	runes := []rune(text)
+	n := len(runes)
+	pages := 1
+	if n > 0 && max > 0 {
+		pages = (n + max - 1) / max
+	}
+	if page > pages {
+		return "", 0, fmt.Errorf("requested page %d, but document only has %d pages", page, pages)
+	}
+	if max <= 0 || n == 0 {
+		return "", pages, nil
+	}
+	start := (page - 1) * max
+	end := start + max
+	if end > n {
+		end = n
+	}
+	return string(runes[start:end]), pages, nil
+}
+
+// plainBlocks turns pdftotext output into paragraphs. Blank lines
+// separate paragraphs. A form feed starts a new page of the PDF and
+// is treated as a paragraph break. If the file is one blob of lines,
+// each non-empty line is a block so keywords can still pick a match.
+func plainBlocks(plain string) []string {
+	plain = strings.ReplaceAll(plain, "\r\n", "\n")
+	plain = strings.ReplaceAll(plain, "\r", "\n")
+	plain = strings.ReplaceAll(plain, "\f", "\n\n")
+	chunks := splitParagraphs(plain)
+	if len(chunks) <= 1 {
+		chunks = strings.Split(plain, "\n")
+	}
+	var blocks []string
+	for _, chunk := range chunks {
+		if t := clean(chunk); t != "" {
+			blocks = append(blocks, t)
 		}
-		runes := len([]rune(block))
-		if used+sep+runes <= max {
-			parts = append(parts, block)
-			used += sep + runes
+	}
+	return blocks
+}
+
+// splitParagraphs splits on blank lines and keeps document order.
+func splitParagraphs(s string) []string {
+	raw := strings.Split(s, "\n")
+	var chunks []string
+	var cur []string
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		chunks = append(chunks, strings.Join(cur, " "))
+		cur = nil
+	}
+	for _, line := range raw {
+		if strings.TrimSpace(line) == "" {
+			flush()
 			continue
 		}
-		remain := max - used - sep
-		if remain <= 0 {
-			break
-		}
-		parts = append(parts, limitRunes(block, remain))
-		break
+		cur = append(cur, line)
 	}
-	return strings.Join(parts, "\n\n")
+	flush()
+	return chunks
 }
 
 // limitRunes cuts s to at most max runes.

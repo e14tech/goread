@@ -2,12 +2,12 @@
 // relevant to a question, stripped and capped, so a language model
 // can read the page without overflowing its context window.
 //
-//	goread [-max 1500] URL question
+//	goread [-max 1500] [-page 1] URL question
 //
-// Success prints {"title","url","text"} and exits 0. Any failure
-// prints {"error":"..."} on stdout and exits 1. ollama-door reads
-// that stdout as the tool result. -h prints usage on stderr and
-// does not print JSON.
+// Success prints {"title","url","text","page","pages"} and, when the
+// page has links, "links". Exit 0. Any failure prints {"error":"..."}
+// on stdout and exits 1. ollama-door reads that stdout as the tool
+// result. -h prints usage on stderr and does not print JSON.
 package main
 
 import (
@@ -30,16 +30,23 @@ const (
 	// 64KB stdout cap, even if JSON has to escape quotes.
 	maxMaxRunes = 8000
 
+	// defaultPage is the first slice of the extracted text.
+	defaultPage = 1
+
 	// maxTitleRunes stops a huge <title> from crowding out the text.
 	maxTitleRunes = 200
 )
 
 // result is the success JSON. The field names are what the model reads.
 // Empty strings stay "", not null, so the shape does not change.
+// links is omitted when the page has none, including every PDF.
 type result struct {
-	Title string `json:"title"`
-	URL   string `json:"url"`
-	Text  string `json:"text"`
+	Title string     `json:"title"`
+	URL   string     `json:"url"`
+	Text  string     `json:"text"`
+	Page  int        `json:"page"`
+	Pages int        `json:"pages"`
+	Links []pageLink `json:"links,omitempty"`
 }
 
 // toolError is the failure JSON. Same shape gosearch uses.
@@ -50,6 +57,7 @@ type toolError struct {
 // options is one parsed invocation.
 type options struct {
 	max      int
+	page     int
 	pageURL  string
 	question string
 }
@@ -92,20 +100,40 @@ func run(args []string, stdout io.Writer, allow allowFunc, lookup lookupFunc) er
 	if err != nil {
 		return err
 	}
-	page, err := fetchHTML(context.Background(), opts.pageURL, allow, lookup)
+	// poppler-utils is required even for HTML. Fail before any network
+	// call so a missing pdftotext is obvious.
+	if err := requirePDFToText(); err != nil {
+		return err
+	}
+	page, err := fetchPage(context.Background(), opts.pageURL, allow, lookup)
 	if err != nil {
 		return err
 	}
 	// The question is only used here, to pick paragraphs. It is not
 	// sent to the site.
-	title, text, err := relevantText(page.html, opts.question, opts.max)
-	if err != nil {
-		return err
+	var got extracted
+	if page.isPDF {
+		plain, err := extractPDF(context.Background(), page.pdf)
+		if err != nil {
+			return err
+		}
+		got, err = extractPlain(plain, opts.question, opts.max, opts.page)
+		if err != nil {
+			return err
+		}
+	} else {
+		got, err = extractHTML(page.html, page.finalURL, opts.question, opts.max, opts.page)
+		if err != nil {
+			return err
+		}
 	}
 	return writeResult(stdout, result{
-		Title: limitRunes(title, maxTitleRunes),
+		Title: limitRunes(got.title, maxTitleRunes),
 		URL:   page.finalURL,
-		Text:  text,
+		Text:  got.text,
+		Page:  got.page,
+		Pages: got.pages,
+		Links: got.links,
 	})
 }
 
@@ -121,6 +149,7 @@ func parseArgs(args []string) (options, error) {
 	fs.Usage = func() {}
 
 	max := fs.Int("max", defaultMaxRunes, "maximum characters of page text to return")
+	page := fs.Int("page", defaultPage, "1-based slice of the extracted text, sized to -max")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(fs)
@@ -128,30 +157,34 @@ func parseArgs(args []string) (options, error) {
 		return options{}, err
 	}
 	if *max < 1 || *max > maxMaxRunes {
-		return options{}, fmt.Errorf("-max must be from 1 to %d", maxMaxRunes)
+		return options{}, fmt.Errorf("requested -max %d, but -max must be from 1 to %d runes", *max, maxMaxRunes)
+	}
+	if *page < 1 {
+		return options{}, fmt.Errorf("requested page %d, but pages start at 1", *page)
 	}
 	// Flags come first. Parsing stops at the URL, so a question that
 	// looks like a flag (for example "-h") stays a question.
 	rest := fs.Args()
 	if len(rest) != 2 {
-		return options{}, errors.New("usage: goread [-max 1500] URL question")
+		return options{}, errors.New("usage: goread [-max 1500] [-page 1] URL question (need a URL and a question)")
 	}
 	pageURL := strings.TrimSpace(rest[0])
 	question := strings.TrimSpace(rest[1])
 	if pageURL == "" {
-		return options{}, errors.New("URL is required")
+		return options{}, errors.New("URL is required: pass an http or https page address")
 	}
 	if question == "" {
-		return options{}, errors.New("question is required")
+		return options{}, errors.New("question is required: pass the words to keep from the page")
 	}
-	return options{max: *max, pageURL: pageURL, question: question}, nil
+	return options{max: *max, page: *page, pageURL: pageURL, question: question}, nil
 }
 
 // printUsage writes the help text to stderr. stdout stays empty so
 // help cannot be mistaken for a tool result.
 func printUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, "usage: goread [-max %d] URL question\n\n", defaultMaxRunes)
-	fmt.Fprintf(os.Stderr, "Fetch one http or https page and print the text that matches the question, as JSON.\n\n")
+	fmt.Fprintf(os.Stderr, "usage: goread [-max %d] [-page %d] URL question\n\n", defaultMaxRunes, defaultPage)
+	fmt.Fprintf(os.Stderr, "Fetch one http or https page (HTML or PDF) and print the text that matches the question, as JSON.\n")
+	fmt.Fprintf(os.Stderr, "pdftotext from poppler-utils must be on PATH.\n\n")
 	fs.SetOutput(os.Stderr)
 	fs.PrintDefaults()
 }
