@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -140,22 +141,39 @@ func TestLimitRunesIsRuneSafe(t *testing.T) {
 	}
 }
 
-func TestJoinLimitedNeverExceedsMax(t *testing.T) {
-	blocks := []string{
-		strings.Repeat("a", 20),
-		strings.Repeat("b", 20),
-		strings.Repeat("c", 20),
-	}
+func TestPaginateSlicesAndCountsPages(t *testing.T) {
+	text := strings.Repeat("a", 20) + "\n\n" + strings.Repeat("b", 20) + "\n\n" + strings.Repeat("c", 20)
 	for max := 1; max <= 80; max++ {
-		got := joinLimited(blocks, max)
+		got, pages, err := paginate(text, max, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if n := utf8.RuneCountInString(got); n > max {
 			t.Fatalf("max %d got %d %q", max, n, got)
 		}
+		if pages < 1 {
+			t.Fatalf("pages %d", pages)
+		}
 	}
-	got := joinLimited(blocks, 1000)
-	want := blocks[0] + "\n\n" + blocks[1] + "\n\n" + blocks[2]
-	if got != want {
-		t.Fatalf("full join %q", got)
+	got, pages, err := paginate(text, 1000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages != 1 || got != text {
+		t.Fatalf("full page pages=%d text %q", pages, got)
+	}
+}
+
+func TestPaginateRejectsBadPage(t *testing.T) {
+	if _, _, err := paginate("hello", 10, 0); err == nil || !strings.Contains(err.Error(), "-page must be at least 1") {
+		t.Fatalf("page 0: %v", err)
+	}
+	if _, _, err := paginate("hello", 10, 2); err == nil || !strings.Contains(err.Error(), "past the last page") {
+		t.Fatalf("page 2: %v", err)
+	}
+	slice, pages, err := paginate("", 10, 1)
+	if err != nil || pages != 1 || slice != "" {
+		t.Fatalf("empty slice %q pages %d err %v", slice, pages, err)
 	}
 }
 
@@ -165,5 +183,91 @@ func TestCleanCollapsesWhitespace(t *testing.T) {
 	}
 	if got := clean("hi \U0001F600 there"); got != "hi there" {
 		t.Fatalf("emoji clean %q", got)
+	}
+}
+
+func TestDivOnlyPageExtractsText(t *testing.T) {
+	const doc = `<html><body>
+	<div>The cat sleeps on the mat.</div>
+	<div>Dogs like long walks.</div>
+	</body></html>`
+	_, text, err := relevantText(doc, "cat", 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "The cat sleeps on the mat." {
+		t.Fatalf("text %q", text)
+	}
+}
+
+func TestWrapperDivDoesNotDuplicateParagraph(t *testing.T) {
+	const doc = `<div class="wrap"><p>Hello there.</p></div>`
+	_, text, err := relevantText(doc, "hello", 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "Hello there." {
+		t.Fatalf("text %q", text)
+	}
+	if strings.Count(text, "Hello") != 1 {
+		t.Fatalf("duplicated: %q", text)
+	}
+}
+
+func TestKeywordMatchThenPage(t *testing.T) {
+	// Keywords apply to the whole page first. Paging then slices the
+	// matching text, so page 2 is more of the matches, not a raw slice
+	// of the original document.
+	var b strings.Builder
+	b.WriteString("<p>intro without the topic</p>")
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&b, "<p>cats paragraph %d %s</p>", i, strings.Repeat("x", 40))
+	}
+	got, err := extractHTML(b.String(), "https://example.com/", "cats", 80, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got.text, "intro without") {
+		t.Fatalf("page 1 kept unmatched text: %q", got.text)
+	}
+	if !strings.Contains(got.text, "cats paragraph 0") {
+		t.Fatalf("page 1 missing first match: %q", got.text)
+	}
+	if got.pages < 2 {
+		t.Fatalf("pages %d, want more than one", got.pages)
+	}
+	got2, err := extractHTML(b.String(), "https://example.com/", "cats", 80, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.page != 2 || got2.pages != got.pages {
+		t.Fatalf("page %d pages %d", got2.page, got2.pages)
+	}
+	if strings.Contains(got2.text, "intro without") {
+		t.Fatalf("page 2 kept unmatched text: %q", got2.text)
+	}
+	if got.text == got2.text {
+		t.Fatal("page 2 repeated page 1")
+	}
+}
+
+func TestExtractHTMLOutOfRangePage(t *testing.T) {
+	_, err := extractHTML("<p>short</p>", "https://example.com/", "short", 1500, 2)
+	if err == nil || !strings.Contains(err.Error(), "past the last page") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPlainBlocksAndPDFKeywords(t *testing.T) {
+	plain := "Cats need water.\n\nDogs like walks.\n\nFish swim.\n"
+	got, err := extractPlain(plain, "cats water", 1500, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.text != "Cats need water." {
+		t.Fatalf("text %q", got.text)
+	}
+	if got.page != 1 || got.pages != 1 {
+		t.Fatalf("page %d pages %d", got.page, got.pages)
 	}
 }

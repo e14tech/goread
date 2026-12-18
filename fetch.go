@@ -33,6 +33,10 @@ const (
 	// 1MB is plenty for an article and small enough to throw away.
 	maxBodyBytes = 1 << 20
 
+	// maxPDFBytes is the most PDF we will read. PDFs are larger than
+	// HTML articles, and pdftotext needs the whole file. 10MB is the cap.
+	maxPDFBytes = 10 << 20
+
 	// maxURLBytes rejects a huge address before we dial it. The URL
 	// is also copied into the JSON, and that JSON must stay small.
 	maxURLBytes = 2048
@@ -51,11 +55,14 @@ type allowFunc func(net.IP) bool
 // DNS rebinding without the network. nil means the system resolver.
 type lookupFunc func(ctx context.Context, host string) ([]net.IP, error)
 
-// fetchedPage is the HTML we kept, already decoded to UTF-8, and the
-// address we ended on after redirects.
+// fetchedPage is what we kept from the response, and the address we
+// ended on after redirects. HTML is decoded to UTF-8. A PDF is the
+// raw bytes, still to be passed through pdftotext.
 type fetchedPage struct {
 	finalURL string
 	html     string
+	pdf      []byte
+	isPDF    bool
 }
 
 // fetcher is one page fetch. allow and lookup are fixed for the call.
@@ -144,9 +151,11 @@ func isPublicIP(ip net.IP) bool {
 	return true
 }
 
-// fetchHTML GETs rawURL and returns the HTML as UTF-8.
+// fetchPage GETs rawURL and returns HTML as UTF-8 or a PDF as bytes.
 // allow and lookup may be nil. See allowFunc and lookupFunc.
-func fetchHTML(ctx context.Context, rawURL string, allow allowFunc, lookup lookupFunc) (fetchedPage, error) {
+// The SSRF checks are the same for HTML and PDF: DNS, every redirect,
+// and dial time.
+func fetchPage(ctx context.Context, rawURL string, allow allowFunc, lookup lookupFunc) (fetchedPage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -168,7 +177,8 @@ func fetchHTML(ctx context.Context, rawURL string, allow allowFunc, lookup looku
 		return fetchedPage{}, err
 	}
 	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Accept", "text/html, application/xhtml+xml;q=0.9")
+	// HTML is preferred. PDF is accepted when that is what the server sends.
+	req.Header.Set("Accept", "text/html, application/xhtml+xml;q=0.9, application/pdf;q=0.8")
 
 	resp, err := f.client().Do(req)
 	if err != nil {
@@ -189,9 +199,12 @@ func fetchHTML(ctx context.Context, rawURL string, allow allowFunc, lookup looku
 	if err := validateURL(final); err != nil {
 		return fetchedPage{}, err
 	}
-	body, charset, err := readLimitedHTML(resp)
+	body, charset, isPDF, err := readLimitedBody(resp)
 	if err != nil {
 		return fetchedPage{}, err
+	}
+	if isPDF {
+		return fetchedPage{finalURL: final.String(), pdf: body, isPDF: true}, nil
 	}
 	decoded, err := decodeBody(body, charset)
 	if err != nil {
@@ -426,26 +439,36 @@ func parsePort(p string) (int, error) {
 	return n, nil
 }
 
-// readLimitedHTML checks the content type, then reads at most
-// maxBodyBytes+1. The extra byte tells "exactly the cap" apart from
-// "bigger than the cap". A bigger page is an error. We do not parse
-// a cut-off document.
-func readLimitedHTML(resp *http.Response) ([]byte, string, error) {
+// readLimitedBody checks the content type, then reads at most cap+1.
+// The extra byte tells "exactly the cap" apart from "bigger than the
+// cap". A bigger page is an error. We do not parse a cut-off document.
+// HTML stays at 1MB. PDF may be up to 10MB.
+func readLimitedBody(resp *http.Response) ([]byte, string, bool, error) {
 	media, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || !htmlMedia(media) {
+	if err != nil || (!htmlMedia(media) && !pdfMedia(media)) {
 		if media == "" {
-			return nil, "", errors.New("page is not HTML")
+			return nil, "", false, errors.New("page is not HTML or PDF")
 		}
-		return nil, "", fmt.Errorf("page is not HTML (%s)", media)
+		return nil, "", false, fmt.Errorf("page is not HTML or PDF (%s)", media)
+	}
+	if pdfMedia(media) {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes+1))
+		if err != nil {
+			return nil, "", false, fmt.Errorf("reading page: %w", err)
+		}
+		if int64(len(body)) > maxPDFBytes {
+			return nil, "", false, errors.New("PDF is larger than 10MB")
+		}
+		return body, "", true, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("reading page: %w", err)
+		return nil, "", false, fmt.Errorf("reading page: %w", err)
 	}
 	if int64(len(body)) > maxBodyBytes {
-		return nil, "", errors.New("page is larger than 1MB")
+		return nil, "", false, errors.New("page is larger than 1MB")
 	}
-	return body, params["charset"], nil
+	return body, params["charset"], false, nil
 }
 
 func htmlMedia(media string) bool {
@@ -455,6 +478,10 @@ func htmlMedia(media string) bool {
 	default:
 		return false
 	}
+}
+
+func pdfMedia(media string) bool {
+	return strings.ToLower(media) == "application/pdf"
 }
 
 // cp1252 is the Windows-1252 mapping for bytes 0x80-0x9F.

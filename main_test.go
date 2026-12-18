@@ -36,6 +36,9 @@ func TestExecuteSuccess(t *testing.T) {
 	if got.Text != "Feed the cat twice a day." {
 		t.Fatalf("text %q", got.Text)
 	}
+	if got.Page != 1 || got.Pages != 1 {
+		t.Fatalf("page %d pages %d", got.Page, got.Pages)
+	}
 	if strings.Contains(stdout.String(), `\u0026`) || strings.Contains(stdout.String(), `\u003c`) {
 		t.Fatalf("JSON escaped HTML: %s", stdout.String())
 	}
@@ -57,8 +60,8 @@ func TestExecuteMaxCap(t *testing.T) {
 	if n := utf8.RuneCountInString(got.Text); n != 20 {
 		t.Fatalf("text runes = %d %q", n, got.Text)
 	}
-	if !strings.HasSuffix(got.Text, "...") {
-		t.Fatalf("expected an ellipsis, got %q", got.Text)
+	if got.Page != 1 || got.Pages < 2 {
+		t.Fatalf("page %d pages %d", got.Page, got.Pages)
 	}
 }
 
@@ -118,6 +121,8 @@ func TestExecuteUsageErrors(t *testing.T) {
 		{name: "empty question", args: []string{"http://example.com", "   "}, want: "question is required"},
 		{name: "max zero", args: []string{"-max", "0", "http://example.com", "q"}, want: "-max must be"},
 		{name: "max huge", args: []string{"-max", "99999", "http://example.com", "q"}, want: "-max must be"},
+		{name: "page zero", args: []string{"-page", "0", "http://example.com", "q"}, want: "-page must be at least 1"},
+		{name: "page negative", args: []string{"-page", "-1", "http://example.com", "q"}, want: "-page must be at least 1"},
 		{name: "bad flag", args: []string{"-bogus"}, want: "flag provided but not defined"},
 	}
 	for _, tt := range tests {
