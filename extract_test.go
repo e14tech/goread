@@ -165,10 +165,10 @@ func TestPaginateSlicesAndCountsPages(t *testing.T) {
 }
 
 func TestPaginateRejectsBadPage(t *testing.T) {
-	if _, _, err := paginate("hello", 10, 0); err == nil || !strings.Contains(err.Error(), "-page must be at least 1") {
+	if _, _, err := paginate("hello", 10, 0); err == nil || !strings.Contains(err.Error(), "requested page 0, but pages start at 1") {
 		t.Fatalf("page 0: %v", err)
 	}
-	if _, _, err := paginate("hello", 10, 2); err == nil || !strings.Contains(err.Error(), "past the last page") {
+	if _, _, err := paginate("hello", 10, 2); err == nil || !strings.Contains(err.Error(), "requested page 2, but document only has 1 pages") {
 		t.Fatalf("page 2: %v", err)
 	}
 	slice, pages, err := paginate("", 10, 1)
@@ -253,7 +253,7 @@ func TestKeywordMatchThenPage(t *testing.T) {
 
 func TestExtractHTMLOutOfRangePage(t *testing.T) {
 	_, err := extractHTML("<p>short</p>", "https://example.com/", "short", 1500, 2)
-	if err == nil || !strings.Contains(err.Error(), "past the last page") {
+	if err == nil || !strings.Contains(err.Error(), "requested page 2, but document only has 1 pages") {
 		t.Fatalf("err=%v", err)
 	}
 }

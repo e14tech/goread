@@ -121,8 +121,8 @@ func TestExecuteUsageErrors(t *testing.T) {
 		{name: "empty question", args: []string{"http://example.com", "   "}, want: "question is required"},
 		{name: "max zero", args: []string{"-max", "0", "http://example.com", "q"}, want: "-max must be"},
 		{name: "max huge", args: []string{"-max", "99999", "http://example.com", "q"}, want: "-max must be"},
-		{name: "page zero", args: []string{"-page", "0", "http://example.com", "q"}, want: "-page must be at least 1"},
-		{name: "page negative", args: []string{"-page", "-1", "http://example.com", "q"}, want: "-page must be at least 1"},
+		{name: "page zero", args: []string{"-page", "0", "http://example.com", "q"}, want: "requested page 0, but pages start at 1"},
+		{name: "page negative", args: []string{"-page", "-1", "http://example.com", "q"}, want: "requested page -1, but pages start at 1"},
 		{name: "bad flag", args: []string{"-bogus"}, want: "flag provided but not defined"},
 	}
 	for _, tt := range tests {

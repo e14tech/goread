@@ -113,7 +113,7 @@ func run(args []string, stdout io.Writer, allow allowFunc, lookup lookupFunc) er
 	// sent to the site.
 	var got extracted
 	if page.isPDF {
-		plain, err := pdfToText(context.Background(), page.pdf)
+		plain, err := extractPDF(context.Background(), page.pdf)
 		if err != nil {
 			return err
 		}
@@ -157,24 +157,24 @@ func parseArgs(args []string) (options, error) {
 		return options{}, err
 	}
 	if *max < 1 || *max > maxMaxRunes {
-		return options{}, fmt.Errorf("-max must be from 1 to %d", maxMaxRunes)
+		return options{}, fmt.Errorf("requested -max %d, but -max must be from 1 to %d runes", *max, maxMaxRunes)
 	}
 	if *page < 1 {
-		return options{}, errors.New("-page must be at least 1")
+		return options{}, fmt.Errorf("requested page %d, but pages start at 1", *page)
 	}
 	// Flags come first. Parsing stops at the URL, so a question that
 	// looks like a flag (for example "-h") stays a question.
 	rest := fs.Args()
 	if len(rest) != 2 {
-		return options{}, errors.New("usage: goread [-max 1500] [-page 1] URL question")
+		return options{}, errors.New("usage: goread [-max 1500] [-page 1] URL question (need a URL and a question)")
 	}
 	pageURL := strings.TrimSpace(rest[0])
 	question := strings.TrimSpace(rest[1])
 	if pageURL == "" {
-		return options{}, errors.New("URL is required")
+		return options{}, errors.New("URL is required: pass an http or https page address")
 	}
 	if question == "" {
-		return options{}, errors.New("question is required")
+		return options{}, errors.New("question is required: pass the words to keep from the page")
 	}
 	return options{max: *max, page: *page, pageURL: pageURL, question: question}, nil
 }

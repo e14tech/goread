@@ -185,12 +185,15 @@ func fetchPage(ctx context.Context, rawURL string, allow allowFunc, lookup looku
 		if resp != nil && resp.Body != nil {
 			resp.Body.Close()
 		}
-		return fetchedPage{}, err
+		if ctx.Err() != nil {
+			return fetchedPage{}, fmt.Errorf("fetch timed out after %s for %s: %w", requestTimeout, u.String(), err)
+		}
+		return fetchedPage{}, fmt.Errorf("fetch failed for %s: %w", u.String(), err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fetchedPage{}, fmt.Errorf("page returned HTTP %d", resp.StatusCode)
+		return fetchedPage{}, fmt.Errorf("fetch failed: HTTP %d %s for %s", resp.StatusCode, http.StatusText(resp.StatusCode), requestURLString(resp, u))
 	}
 	final := resp.Request.URL
 	if final == nil {
@@ -251,7 +254,7 @@ func (f *fetcher) client() *http.Client {
 // is not sent to the next host.
 func (f *fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		return fmt.Errorf("stopped after %d redirects; last hop was %s", maxRedirects, req.URL)
 	}
 	req.Header.Del("Referer")
 	return f.vet(req.Context(), req.URL)
@@ -265,18 +268,18 @@ func (f *fetcher) vet(ctx context.Context, u *url.URL) error {
 		return err
 	}
 	if len(u.String()) > maxURLBytes {
-		return errors.New("URL is too long")
+		return fmt.Errorf("URL is %d bytes, which exceeds the %d byte limit", len(u.String()), maxURLBytes)
 	}
 	ips, err := f.lookup(ctx, u.Hostname())
 	if err != nil {
-		return fmt.Errorf("lookup %s: %w", u.Hostname(), err)
+		return fmt.Errorf("DNS lookup failed for %s: %w", u.Hostname(), err)
 	}
 	if len(ips) == 0 {
-		return fmt.Errorf("lookup %s: no addresses", u.Hostname())
+		return fmt.Errorf("DNS lookup for %s returned no addresses", u.Hostname())
 	}
 	for _, ip := range ips {
 		if !f.allow(ip) {
-			return fmt.Errorf("refusing non-public address %s for %s", ip, u.Hostname())
+			return fmt.Errorf("refusing non-public address %s for %s: goread only fetches public internet addresses (SSRF guard)", ip, u.Hostname())
 		}
 	}
 	return nil
@@ -293,7 +296,7 @@ func (f *fetcher) vet(ctx context.Context, u *url.URL) error {
 // about to use.
 func (f *fetcher) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
-		return nil, fmt.Errorf("refusing dial network %s", network)
+		return nil, fmt.Errorf("refusing dial network %s: only TCP is allowed", network)
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -301,10 +304,10 @@ func (f *fetcher) dialContext(ctx context.Context, network, addr string) (net.Co
 	}
 	ips, err := f.lookup(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("lookup %s: %w", host, err)
+		return nil, fmt.Errorf("DNS lookup failed for %s at dial time: %w", host, err)
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("lookup %s: no addresses", host)
+		return nil, fmt.Errorf("DNS lookup for %s at dial time returned no addresses", host)
 	}
 	for _, ip := range ips {
 		if err := checkDialAddress(net.JoinHostPort(ip.String(), port), f.allow); err != nil {
@@ -341,11 +344,11 @@ func checkDialAddress(address string, allow allowFunc) error {
 	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
-		return fmt.Errorf("refusing dial address %q", address)
+		return fmt.Errorf("refusing dial address %q: expected host:port with an IP", address)
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !allow(ip) {
-		return fmt.Errorf("refusing non-public address %s", host)
+		return fmt.Errorf("refusing non-public address %s: goread only dials public internet addresses (SSRF guard)", host)
 	}
 	return nil
 }
@@ -373,19 +376,19 @@ func defaultLookup(ctx context.Context, host string) ([]net.IP, error) {
 func parsePageURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, errors.New("URL is required")
+		return nil, errors.New("URL is required: pass an http or https page address")
 	}
 	if len(raw) > maxURLBytes {
-		return nil, errors.New("URL is too long")
+		return nil, fmt.Errorf("URL is %d bytes, which exceeds the %d byte limit", len(raw), maxURLBytes)
 	}
 	// A space, backslash, or control character can hide the real host
 	// from a looser parser. Reject it instead of guessing.
 	if strings.ContainsAny(raw, " \t\r\n\\") || strings.ContainsRune(raw, 0) {
-		return nil, errors.New("URL contains a space, backslash, or control character")
+		return nil, errors.New("URL contains a space, backslash, or control character, which can hide the real host")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, errors.New("invalid URL")
+		return nil, fmt.Errorf("invalid URL %q: %v", raw, err)
 	}
 	if err := validateURL(u); err != nil {
 		return nil, err
@@ -403,12 +406,12 @@ func validateURL(u *url.URL) error {
 	switch u.Scheme {
 	case "http", "https":
 	case "":
-		return errors.New("only http and https URLs are allowed")
+		return errors.New("only http and https URLs are allowed; the address has no scheme")
 	default:
 		return fmt.Errorf("only http and https URLs are allowed, not %s", u.Scheme)
 	}
 	if u.User != nil {
-		return errors.New("URL userinfo is not allowed")
+		return errors.New("URL userinfo is not allowed: remove the username and password from the address")
 	}
 	if u.Hostname() == "" {
 		return errors.New("URL host is empty")
@@ -416,7 +419,7 @@ func validateURL(u *url.URL) error {
 	if p := u.Port(); p != "" {
 		n, err := parsePort(p)
 		if err != nil || n < 1 || n > 65535 {
-			return errors.New("URL port is invalid")
+			return fmt.Errorf("URL port %q is invalid; use a port from 1 to 65535", p)
 		}
 	}
 	return nil
@@ -446,27 +449,31 @@ func parsePort(p string) (int, error) {
 func readLimitedBody(resp *http.Response) ([]byte, string, bool, error) {
 	media, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || (!htmlMedia(media) && !pdfMedia(media)) {
-		if media == "" {
-			return nil, "", false, errors.New("page is not HTML or PDF")
+		raw := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		if raw == "" {
+			return nil, "", false, errors.New("unsupported Content-Type: response has no Content-Type; goread accepts text/html, application/xhtml+xml, and application/pdf")
 		}
-		return nil, "", false, fmt.Errorf("page is not HTML or PDF (%s)", media)
+		if media == "" {
+			media = raw
+		}
+		return nil, "", false, fmt.Errorf("unsupported Content-Type %q; goread accepts text/html, application/xhtml+xml, and application/pdf (not HTML or PDF)", media)
 	}
 	if pdfMedia(media) {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes+1))
 		if err != nil {
-			return nil, "", false, fmt.Errorf("reading page: %w", err)
+			return nil, "", false, fmt.Errorf("reading PDF body failed: %w", err)
 		}
 		if int64(len(body)) > maxPDFBytes {
-			return nil, "", false, errors.New("PDF is larger than 10MB")
+			return nil, "", false, fmt.Errorf("PDF is %s, which exceeds the 10 MB fetch cap", formatBytes(len(body)))
 		}
 		return body, "", true, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
-		return nil, "", false, fmt.Errorf("reading page: %w", err)
+		return nil, "", false, fmt.Errorf("reading HTML body failed: %w", err)
 	}
 	if int64(len(body)) > maxBodyBytes {
-		return nil, "", false, errors.New("page is larger than 1MB")
+		return nil, "", false, fmt.Errorf("HTML page is %s, which exceeds the 1 MB fetch cap", formatBytes(len(body)))
 	}
 	return body, params["charset"], false, nil
 }
@@ -482,6 +489,18 @@ func htmlMedia(media string) bool {
 
 func pdfMedia(media string) bool {
 	return strings.ToLower(media) == "application/pdf"
+}
+
+// requestURLString is the address of this response, or the original
+// URL if the client did not record one.
+func requestURLString(resp *http.Response, fallback *url.URL) string {
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		return resp.Request.URL.String()
+	}
+	if fallback != nil {
+		return fallback.String()
+	}
+	return ""
 }
 
 // cp1252 is the Windows-1252 mapping for bytes 0x80-0x9F.
@@ -508,7 +527,7 @@ func decodeBody(body []byte, charset string) (string, error) {
 	case "windows-1252", "cp1252":
 		return decodeBytes(body, true), nil
 	default:
-		return "", fmt.Errorf("unsupported charset %q", charset)
+		return "", fmt.Errorf("unsupported charset %q; goread accepts utf-8, iso-8859-1, and windows-1252", charset)
 	}
 }
 

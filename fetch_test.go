@@ -320,7 +320,7 @@ func TestBodyTooLarge(t *testing.T) {
 	payload := strings.Repeat("a", maxBodyBytes+1)
 	srv := newHTMLServer(t, "<p>"+payload+"</p>", "text/html")
 	_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
-	if err == nil || !strings.Contains(err.Error(), "larger than 1MB") {
+	if err == nil || !strings.Contains(err.Error(), "1 MB fetch cap") {
 		t.Fatalf("err=%v", err)
 	}
 }

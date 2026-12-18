@@ -96,7 +96,7 @@ func TestPDFToTextRejectsGarbage(t *testing.T) {
 		t.Skip("pdftotext not installed")
 	}
 	_, err := pdfToText(context.Background(), []byte("this is not a pdf"))
-	if err == nil || !strings.Contains(err.Error(), "could not extract PDF text") {
+	if err == nil || !strings.Contains(err.Error(), "pdftotext failed") {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -146,8 +146,11 @@ func TestPDFTooLarge(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	_, err := fetchPage(context.Background(), srv.URL, allowLoopback, nil)
-	if err == nil || !strings.Contains(err.Error(), "larger than 10MB") {
+	if err == nil || !strings.Contains(err.Error(), "10 MB fetch cap") {
 		t.Fatalf("err=%v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("size error should include the actual size: %v", err)
 	}
 }
 
@@ -302,7 +305,7 @@ func TestExecutePagingAndLinks(t *testing.T) {
 		t.Fatalf("expected out of range, stdout %s", stdout.String())
 	}
 	msg := decodeErr(t, stdout.String())
-	if !strings.Contains(msg, "past the last page") {
+	if !strings.Contains(msg, "requested page 99, but document only has") {
 		t.Fatalf("error %q", msg)
 	}
 }

@@ -24,9 +24,9 @@ const (
 // errPDFToTextMissing is returned when pdftotext is not on PATH.
 // poppler-utils is a required runtime dependency, so this is checked
 // before any fetch, including HTML pages.
-var errPDFToTextMissing = errors.New("pdftotext not found on PATH (install poppler-utils)")
+var errPDFToTextMissing = errors.New("pdftotext not found on PATH; it is required to extract PDF text (install poppler-utils)")
 
-// lookPath finds pdftotext. Tests replace it to simulate a missing binary.
+// lookPath finds helper binaries. Tests replace it to simulate a missing tool.
 var lookPath = exec.LookPath
 
 // runPDF extracts text from pdf with the binary at path.
@@ -65,20 +65,17 @@ func runPDFToText(ctx context.Context, path string, pdf []byte) (string, error) 
 
 	cmd := exec.CommandContext(ctx, path, "-layout", "-", "-")
 	cmd.Stdin = bytes.NewReader(pdf)
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &capWriter{w: &stdout, n: maxPDFTextBytes}
-	cmd.Stderr = io.Discard
+	cmd.Stderr = &capWriter{w: &stderr, n: 2048}
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return "", errors.New("PDF text extraction timed out")
-		}
-		return "", errors.New("could not extract PDF text")
+		return "", toolCmdError("pdftotext", pdfToTextTimeout, err, stderr.String(), ctx)
 	}
 	return stdout.String(), nil
 }
 
 // capWriter keeps the first n bytes and then discards the rest.
-// Discarding, rather than failing the write, lets pdftotext finish
+// Discarding, rather than failing the write, lets the helper finish
 // instead of dying on a broken pipe.
 type capWriter struct {
 	w io.Writer

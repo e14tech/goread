@@ -324,7 +324,7 @@ func joinBlocks(blocks []string) string {
 // past the end is an error that names the last page.
 func paginate(text string, max, page int) (string, int, error) {
 	if page < 1 {
-		return "", 0, fmt.Errorf("-page must be at least 1")
+		return "", 0, fmt.Errorf("requested page %d, but pages start at 1", page)
 	}
 	runes := []rune(text)
 	n := len(runes)
@@ -333,7 +333,7 @@ func paginate(text string, max, page int) (string, int, error) {
 		pages = (n + max - 1) / max
 	}
 	if page > pages {
-		return "", 0, fmt.Errorf("-page %d is past the last page (%d)", page, pages)
+		return "", 0, fmt.Errorf("requested page %d, but document only has %d pages", page, pages)
 	}
 	if max <= 0 || n == 0 {
 		return "", pages, nil
