@@ -22,7 +22,7 @@ func TestExecuteSuccess(t *testing.T) {
 	srv := newHTMLServer(t, doc, "text/html; charset=utf-8")
 
 	var stdout strings.Builder
-	code := executeWith([]string{srv.URL, "cat"}, &stdout, allowLoopback, nil)
+	code := executeWith([]string{"-js", "off", srv.URL, "cat"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("exit %d stdout %s", code, stdout.String())
 	}
@@ -52,7 +52,7 @@ func TestExecuteMaxCap(t *testing.T) {
 	srv := newHTMLServer(t, doc, "text/html")
 
 	var stdout strings.Builder
-	code := executeWith([]string{"-max", "20", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
+	code := executeWith([]string{"-js", "off", "-max", "20", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("exit %d stdout %s", code, stdout.String())
 	}
@@ -70,7 +70,7 @@ func TestExecuteDefaultMax(t *testing.T) {
 	srv := newHTMLServer(t, doc, "text/html")
 
 	var stdout strings.Builder
-	code := executeWith([]string{srv.URL, "what is it"}, &stdout, allowLoopback, nil)
+	code := executeWith([]string{"-js", "off", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}
@@ -85,7 +85,7 @@ func TestExecuteTitleCap(t *testing.T) {
 	srv := newHTMLServer(t, doc, "text/html")
 
 	var stdout strings.Builder
-	code := executeWith([]string{srv.URL, "hello"}, &stdout, allowLoopback, nil)
+	code := executeWith([]string{"-js", "off", srv.URL, "hello"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("exit %d stdout %s", code, stdout.String())
 	}
@@ -100,7 +100,7 @@ func TestExecuteOutputUnderToolLimit(t *testing.T) {
 	srv := newHTMLServer(t, doc, "text/html")
 
 	var stdout strings.Builder
-	code := executeWith([]string{"-max", "8000", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
+	code := executeWith([]string{"-js", "off", "-max", "8000", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}
@@ -124,6 +124,7 @@ func TestExecuteUsageErrors(t *testing.T) {
 		{name: "page zero", args: []string{"-page", "0", "http://example.com", "q"}, want: "requested page 0, but pages start at 1"},
 		{name: "page negative", args: []string{"-page", "-1", "http://example.com", "q"}, want: "requested page -1, but pages start at 1"},
 		{name: "bad flag", args: []string{"-bogus"}, want: "flag provided but not defined"},
+		{name: "bad js", args: []string{"-js", "sometimes", "http://example.com", "q"}, want: "auto, on, or off"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

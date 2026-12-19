@@ -2,7 +2,7 @@
 // relevant to a question, stripped and capped, so a language model
 // can read the page without overflowing its context window.
 //
-//	goread [-max 1500] [-page 1] URL question
+//	goread [-max 1500] [-page 1] [-js auto] URL question
 //
 // Success prints {"title","url","text","page","pages"} and, when the
 // page has links, "links". Exit 0. Any failure prints {"error":"..."}
@@ -58,6 +58,8 @@ type toolError struct {
 type options struct {
 	max      int
 	page     int
+	js       string
+	browser  string
 	pageURL  string
 	question string
 }
@@ -122,7 +124,11 @@ func run(args []string, stdout io.Writer, allow allowFunc, lookup lookupFunc) er
 			return err
 		}
 	} else {
-		got, err = extractHTML(page.html, page.finalURL, opts.question, opts.max, opts.page)
+		htmlDoc, err := maybeRenderJS(context.Background(), opts.js, page.html, page.finalURL, opts.browser, allow, lookup)
+		if err != nil {
+			return err
+		}
+		got, err = extractHTML(htmlDoc, page.finalURL, opts.question, opts.max, opts.page)
 		if err != nil {
 			return err
 		}
@@ -150,6 +156,8 @@ func parseArgs(args []string) (options, error) {
 
 	max := fs.Int("max", defaultMaxRunes, "maximum characters of page text to return")
 	page := fs.Int("page", defaultPage, "1-based slice of the extracted text, sized to -max")
+	js := fs.String("js", defaultJSMode, "JavaScript rendering: auto, on, or off")
+	browser := fs.String("browser", "", "headless Chrome or Chromium binary (default: search PATH, or GOREAD_BROWSER)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(fs)
@@ -162,11 +170,15 @@ func parseArgs(args []string) (options, error) {
 	if *page < 1 {
 		return options{}, fmt.Errorf("requested page %d, but pages start at 1", *page)
 	}
+	jsMode, err := parseJSMode(*js)
+	if err != nil {
+		return options{}, err
+	}
 	// Flags come first. Parsing stops at the URL, so a question that
 	// looks like a flag (for example "-h") stays a question.
 	rest := fs.Args()
 	if len(rest) != 2 {
-		return options{}, errors.New("usage: goread [-max 1500] [-page 1] URL question (need a URL and a question)")
+		return options{}, errors.New("usage: goread [-max 1500] [-page 1] [-js auto] URL question (need a URL and a question)")
 	}
 	pageURL := strings.TrimSpace(rest[0])
 	question := strings.TrimSpace(rest[1])
@@ -176,15 +188,17 @@ func parseArgs(args []string) (options, error) {
 	if question == "" {
 		return options{}, errors.New("question is required: pass the words to keep from the page")
 	}
-	return options{max: *max, page: *page, pageURL: pageURL, question: question}, nil
+	return options{max: *max, page: *page, js: jsMode, browser: strings.TrimSpace(*browser), pageURL: pageURL, question: question}, nil
 }
 
 // printUsage writes the help text to stderr. stdout stays empty so
 // help cannot be mistaken for a tool result.
 func printUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, "usage: goread [-max %d] [-page %d] URL question\n\n", defaultMaxRunes, defaultPage)
+	fmt.Fprintf(os.Stderr, "usage: goread [-max %d] [-page %d] [-js %s] URL question\n\n", defaultMaxRunes, defaultPage, defaultJSMode)
 	fmt.Fprintf(os.Stderr, "Fetch one http or https page (HTML or PDF) and print the text that matches the question, as JSON.\n")
-	fmt.Fprintf(os.Stderr, "pdftotext from poppler-utils must be on PATH.\n\n")
+	fmt.Fprintf(os.Stderr, "pdftotext from poppler-utils must be on PATH.\n")
+	fmt.Fprintf(os.Stderr, "-js auto (default) renders a JavaScript shell with headless Chrome or Chromium when one is installed.\n")
+	fmt.Fprintf(os.Stderr, "-js on forces that render. -js off keeps the plain HTTP fetch. -browser sets the binary.\n\n")
 	fs.SetOutput(os.Stderr)
 	fs.PrintDefaults()
 }

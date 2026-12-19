@@ -271,7 +271,7 @@ func TestExecutePagingAndLinks(t *testing.T) {
 	srv := newHTMLServer(t, doc, "text/html")
 
 	var stdout strings.Builder
-	code := executeWith([]string{"-max", "40", srv.URL, "cats"}, &stdout, allowLoopback, nil)
+	code := executeWith([]string{"-js", "off", "-max", "40", srv.URL, "cats"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("exit %d stdout %s", code, stdout.String())
 	}
@@ -290,7 +290,7 @@ func TestExecutePagingAndLinks(t *testing.T) {
 	}
 
 	stdout.Reset()
-	code = executeWith([]string{"-max", "40", "-page", "2", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
+	code = executeWith([]string{"-js", "off", "-max", "40", "-page", "2", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
 	if code != 0 {
 		t.Fatalf("page 2 exit %d stdout %s", code, stdout.String())
 	}
@@ -300,7 +300,7 @@ func TestExecutePagingAndLinks(t *testing.T) {
 	}
 
 	stdout.Reset()
-	code = executeWith([]string{"-page", "99", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
+	code = executeWith([]string{"-js", "off", "-page", "99", srv.URL, "what is it"}, &stdout, allowLoopback, nil)
 	if code == 0 {
 		t.Fatalf("expected out of range, stdout %s", stdout.String())
 	}
